@@ -37,10 +37,18 @@ def list_backends() -> dict[str, type[Backend]]:
     return dict(sorted(_REGISTRY.items()))
 
 
-def create_backend(backend_type: str, config: dict[str, str]) -> Backend:
+def create_backend(
+    backend_type: str,
+    config: dict[str, str],
+    *,
+    config_manager: ConfigManager | None = None,
+) -> Backend:
     """Instantiate a backend from its type name and config dictionary."""
     cls = get_backend_class(backend_type)
-    return cls(**{k: v for k, v in config.items() if k != "type"})
+    kwargs = {k: v for k, v in config.items() if k != "type"}
+    if backend_type.lower() == "crypt" and config_manager is not None:
+        return cls(**kwargs, config_manager=config_manager)  # type: ignore[call-arg]
+    return cls(**kwargs)
 
 
 def open_remote(
@@ -71,7 +79,7 @@ def open_remote(
     backend_type = cfg.get("type")
     if not backend_type:
         raise ValueError(f"Remote '{spec.remote_name}' is missing required 'type' option")
-    backend = create_backend(backend_type, cfg)
+    backend = create_backend(backend_type, cfg, config_manager=cm)
     return backend, Backend.normalize_path(spec.path)
 
 
@@ -84,4 +92,4 @@ def _ensure_builtin_backends_loaded() -> None:
         return
     _BUILTINS_LOADED = True
     # Import built-in backends so their @register_backend decorators execute
-    from pyclone.backends import local, memory, s3  # noqa: F401
+    from pyclone.backends import crypt, gdrive, local, memory, s3, webdav  # noqa: F401

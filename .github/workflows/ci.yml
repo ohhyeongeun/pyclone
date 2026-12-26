@@ -30,6 +30,6 @@ jobs:
 
       - name: Install package and smoke-test CLI
         run: |
-          pip install --no-build-isolation --no-deps .
+          pip install .
           pyclone version
           pyclone backends

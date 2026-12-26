@@ -13,8 +13,13 @@ Built purely on the Python 3.10+ standard library, `pyclone` provides a pluggabl
 ## Features
 
 - **Zero Runtime Dependencies**: Uses only Python's standard library (`http.client`, `ssl`, `hashlib`, `hmac`, `xml.etree.ElementTree`, `concurrent.futures`, `configparser`).
-- **S3-Compatible Backend**: Pure-Python AWS SigV4 signing supporting **AWS S3**, **MinIO**, **Cloudflare R2**, **Backblaze B2**, and custom S3 endpoints, with `ListObjectsV2` pagination, automatic retries, and multipart uploads for large files.
-- **Local & In-Memory Backends**: Atomic temporary-file writes, mtime preservation, path-traversal protection, and an ephemeral `memory` backend for testing/pipelines.
+- **6 Built-in Storage Backends**:
+  - **`s3`**: Pure-Python AWS SigV4 signing supporting **AWS S3**, **MinIO**, **Cloudflare R2**, **Backblaze B2**, and custom S3 endpoints (`ListObjectsV2` pagination, retries, multipart upload).
+  - **`webdav`**: Nextcloud, ownCloud, Synology NAS, and generic DAV servers (`PROPFIND`, `MKCOL`, Basic & Bearer auth).
+  - **`gdrive`**: Google Drive REST API v3 with OAuth2 access tokens and automatic `refresh_token` renewal.
+  - **`crypt`**: Transparent client-side authenticated encryption wrapper around any remote (PBKDF2-HMAC-SHA256 key derivation, SHA-256 CTR + HMAC-SHA256 Encrypt-then-MAC, optional SIV filename encryption).
+  - **`local`**: Atomic temp-file writes, mtime preservation, MD5 hashing, and path-traversal protection.
+  - **`memory`**: Thread-safe ephemeral storage for testing and dry pipelines.
 - **rclone-Style Commands**: `copy`, `sync`, `move`, `check`, `ls`, `lsl`, `lsd`, `tree`, `delete`, `mkdir`, `cat`, `size`, `config`, `backends`.
 - **Transfer Controls**:
   - `--dry-run` preview mode
@@ -74,6 +79,33 @@ pyclone config create minio s3 \
   force_path_style=true \
   access_key_id=minioadmin \
   secret_access_key=minioadmin
+```
+
+**WebDAV (Nextcloud / ownCloud / NAS):**
+```bash
+pyclone config create nextcloud webdav \
+  url=https://cloud.example.com/remote.php/dav/files/alice \
+  username=alice \
+  password=app-password
+```
+
+**Google Drive (OAuth2):**
+```bash
+pyclone config create gdrive gdrive \
+  refresh_token=... \
+  client_id=... \
+  client_secret=...
+```
+
+**Encrypted Vault (`crypt` wrapping any remote):**
+```bash
+pyclone config create vault crypt \
+  remote=my-s3:encrypted-vault \
+  password=your-strong-passphrase \
+  filename_encryption=true
+
+# Files and filenames are encrypted locally before upload
+pyclone sync ./private-docs vault:
 ```
 
 Inspect configured remotes (secrets are redacted by default):
@@ -141,6 +173,9 @@ src/pyclone/
     ├── __init__.py # @register_backend plugin registry
     ├── local.py    # Local filesystem backend
     ├── s3.py       # Pure-Python S3 + AWS SigV4 backend
+    ├── webdav.py   # WebDAV backend (Nextcloud, ownCloud, NAS)
+    ├── gdrive.py   # Google Drive REST API v3 backend
+    ├── crypt.py    # Client-side Encrypt-then-MAC wrapper
     └── memory.py   # Thread-safe in-memory backend
 ```
 

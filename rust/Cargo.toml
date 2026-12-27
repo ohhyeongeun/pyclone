@@ -1,0 +1,11 @@
+[package]
+name = "pyclone-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency multi-threaded Rust directory scanner, SHA-256 hasher, and sync diff engine for pyclone"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

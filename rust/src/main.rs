@@ -129,7 +129,7 @@ pub fn hash_file(path: &Path) -> std::io::Result<(u64, String)> {
     Ok((size, hasher.finalize_hex()))
 }
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -137,29 +137,65 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> s
         if meta.is_dir() {
             collect_files(root, &path, out)?;
         } else if meta.is_file() {
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            // Preserve raw lossless relative path keys so distinct filenames on Unix
+            // (e.g. `a\b` vs `a/b`, or non-UTF-8 byte sequences) never collide.
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
             out.push((rel, path));
         }
     }
     Ok(())
 }
 
-pub fn index_directory_parallel(root: &Path, workers: usize) -> std::io::Result<BTreeMap<String, (u64, String)>> {
-    let mut files = Vec::new();
-    if root.exists() {
-        collect_files(root, root, &mut files)?;
+pub fn index_directory_parallel(
+    root: &Path,
+    workers: usize,
+    allow_missing: bool,
+) -> std::io::Result<BTreeMap<PathBuf, (u64, String)>> {
+    if !root.exists() {
+        if allow_missing {
+            return Ok(BTreeMap::new());
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Directory does not exist: {}", root.display()),
+        ));
     }
+    if !root.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Path is not a directory: {}", root.display()),
+        ));
+    }
+
+    let mut files = Vec::new();
+    collect_files(root, root, &mut files)?;
+
     let workers = workers.max(1).min(files.len().max(1));
     let chunk_size = (files.len() + workers - 1) / workers;
-    let results = Mutex::new(BTreeMap::new());
+    let results: Mutex<BTreeMap<PathBuf, (u64, String)>> = Mutex::new(BTreeMap::new());
+    let first_error: Mutex<Option<std::io::Error>> = Mutex::new(None);
     thread::scope(|s| {
         for chunk in files.chunks(chunk_size.max(1)) {
             let res_ref = &results;
+            let err_ref = &first_error;
             s.spawn(move || {
                 let mut local = Vec::with_capacity(chunk.len());
                 for (rel, path) in chunk {
-                    if let Ok((sz, digest)) = hash_file(path) {
-                        local.push((rel.clone(), (sz, digest)));
+                    if err_ref.lock().unwrap().is_some() {
+                        return;
+                    }
+                    match hash_file(path) {
+                        Ok((sz, digest)) => local.push((rel.clone(), (sz, digest))),
+                        Err(e) => {
+                            let mut guard = err_ref.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(std::io::Error::new(
+                                    e.kind(),
+                                    format!("Failed to hash '{}': {}", path.display(), e),
+                                ));
+                            }
+                            return;
+                        }
                     }
                 }
                 let mut guard = res_ref.lock().unwrap();
@@ -169,6 +205,9 @@ pub fn index_directory_parallel(root: &Path, workers: usize) -> std::io::Result<
             });
         }
     });
+    if let Some(err) = first_error.into_inner().unwrap() {
+        return Err(err);
+    }
     Ok(results.into_inner().unwrap())
 }
 
@@ -188,8 +227,20 @@ fn main() {
         .unwrap_or_else(|| thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
 
     let t0 = Instant::now();
-    let src_idx = index_directory_parallel(src, workers).expect("index src");
-    let dst_idx = index_directory_parallel(dst, workers).expect("index dst");
+    let src_idx = match index_directory_parallel(src, workers, false) {
+        Ok(idx) => idx,
+        Err(e) => {
+            eprintln!("Error indexing source '{}': {}", src.display(), e);
+            std::process::exit(1);
+        }
+    };
+    let dst_idx = match index_directory_parallel(dst, workers, true) {
+        Ok(idx) => idx,
+        Err(e) => {
+            eprintln!("Error indexing destination '{}': {}", dst.display(), e);
+            std::process::exit(1);
+        }
+    };
 
     let mut copy_cnt = 0usize;
     let mut skip_cnt = 0usize;
@@ -222,6 +273,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "pyclone_rs_main_test_{}_{}_{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn test_sha256_streaming() {
@@ -229,5 +308,70 @@ mod tests {
         h.update(b"ab");
         h.update(b"c");
         assert_eq!(h.finalize_hex(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn test_missing_source_directory_rejected() {
+        let tmp = TempDir::new("missing_src");
+        let missing = tmp.path.join("does_not_exist");
+
+        let err = index_directory_parallel(&missing, 2, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let dst_idx = index_directory_parallel(&missing, 2, true).unwrap();
+        assert!(dst_idx.is_empty());
+    }
+
+    #[test]
+    fn test_non_directory_root_rejected() {
+        let tmp = TempDir::new("not_a_dir");
+        let file = tmp.path.join("plain.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        let err = index_directory_parallel(&file, 2, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_preserves_backslash_and_slash_paths() {
+        let tmp = TempDir::new("distinct_paths");
+        let nested_dir = tmp.path.join("a");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(nested_dir.join("b"), b"same-content").unwrap();
+        fs::write(tmp.path.join(r"a\b"), b"same-content").unwrap();
+
+        let idx = index_directory_parallel(&tmp.path, 2, false).unwrap();
+        assert_eq!(idx.len(), 2);
+        assert!(idx.contains_key(Path::new("a/b")));
+        assert!(idx.contains_key(Path::new(r"a\b")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unreadable_file_propagates_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("unreadable");
+        let secret = tmp.path.join("secret.txt");
+        fs::write(&secret, b"cannot-read").unwrap();
+        let mut perms = fs::metadata(&secret).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&secret, perms).unwrap();
+
+        // Skip cleanly if running with elevated privileges that bypass chmod 000.
+        if File::open(&secret).is_ok() {
+            let mut restore = fs::metadata(&secret).unwrap().permissions();
+            restore.set_mode(0o644);
+            let _ = fs::set_permissions(&secret, restore);
+            return;
+        }
+
+        let res = index_directory_parallel(&tmp.path, 2, false);
+        let mut restore = fs::metadata(&secret).unwrap().permissions();
+        restore.set_mode(0o644);
+        let _ = fs::set_permissions(&secret, restore);
+
+        assert!(res.is_err());
     }
 }

@@ -51,19 +51,23 @@ impl RateLimiter {
         if num_bytes == 0 {
             return;
         }
-        let need = num_bytes as f64;
-        loop {
+        // Consume incrementally in chunks capped at bucket capacity so transfers
+        // larger than `bytes_per_sec` never wait forever.
+        let mut remaining = num_bytes as f64;
+        while remaining > 0.0 {
+            let chunk = remaining.min(self.rate);
             let wait = {
                 let mut guard = self.state.lock().unwrap();
                 let now = Instant::now();
                 let elapsed = now.duration_since(guard.1).as_secs_f64();
                 guard.1 = now;
                 guard.0 = self.rate.min(guard.0 + elapsed * self.rate);
-                if guard.0 >= need {
-                    guard.0 -= need;
-                    return;
+                if guard.0 >= chunk {
+                    guard.0 -= chunk;
+                    remaining -= chunk;
+                    continue;
                 }
-                ((need - guard.0) / self.rate).min(0.25)
+                ((chunk - guard.0) / self.rate).min(0.25)
             };
             thread::sleep(Duration::from_secs_f64(wait));
         }

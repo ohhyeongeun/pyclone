@@ -153,6 +153,12 @@ fn main() {
             let opts = parse_transfer_opts(&rest[1..]);
             let stats = delete_path(&b, "", &opts);
             println!("delete: deleted={}, errors={}", stats.deleted, stats.errors);
+            if stats.errors > 0 {
+                for m in stats.error_messages {
+                    eprintln!("  {}", m);
+                }
+                process::exit(1);
+            }
         }
         "crypt-encrypt" => {
             if rest.len() < 2 {

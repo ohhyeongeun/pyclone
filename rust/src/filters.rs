@@ -76,7 +76,50 @@ pub fn parse_size(value: &str) -> Result<u64, String> {
     Ok((amount * mult as f64) as u64)
 }
 
-/// Simple glob matching supporting `*`, `?`, and `[...]` character classes.
+/// Parse a `[...]` character class starting at `p[start] == '['`.
+/// Returns `Some((matched, next_pi))` when a closing `]` is found, or `None`
+/// if unclosed (so the caller can fall back to matching `[` literally).
+fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    if i >= p.len() {
+        return None;
+    }
+    let negated = if p[i] == '!' || p[i] == '^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    if i >= p.len() {
+        return None;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < p.len() {
+        if p[i] == ']' && !first {
+            let ok = if negated { !matched } else { matched };
+            return Some((ok, i + 1));
+        }
+        first = false;
+        let c = p[i];
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            let end = p[i + 2];
+            if ch >= c && ch <= end {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == c {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Simple glob matching supporting `*`, `?`, and `[...]` character classes
+/// (including ranges like `[0-9]` and negation like `[!a-z]` or `[^a-z]`).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -84,7 +127,26 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     let (mut star_pi, mut star_ti) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && p[pi] == '[' {
+            if let Some((matched, next_pi)) = match_char_class(&p, pi, t[ti]) {
+                if matched {
+                    pi = next_pi;
+                    ti += 1;
+                    continue;
+                }
+            } else if p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+                continue;
+            }
+            return false;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {

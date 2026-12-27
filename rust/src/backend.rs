@@ -2,13 +2,17 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::models::ObjectInfo;
-use crate::sha256::{hex_encode, sha256};
+use crate::sha256::{hex_encode, sha256, Sha256};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct BackendError {
@@ -67,6 +71,40 @@ fn now_secs() -> f64 {
     system_time_secs(SystemTime::now())
 }
 
+fn compute_file_etag(path: &Path) -> Result<String, BackendError> {
+    let mut file = File::open(path).map_err(|e| BackendError::new(e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| BackendError::new(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()[..16]))
+}
+
+fn create_unique_temp_file(parent: &Path) -> Result<(PathBuf, File), BackendError> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".pyclone-{}-{}.tmp", pid, seq));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(BackendError::new(e.to_string())),
+        }
+    }
+    Err(BackendError::new("Failed to create unique temporary file"))
+}
+
 #[derive(Clone)]
 pub struct LocalBackend {
     root: PathBuf,
@@ -75,6 +113,14 @@ pub struct LocalBackend {
 impl LocalBackend {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
+    }
+
+    fn canonical_root(&self) -> Result<PathBuf, BackendError> {
+        if self.root.exists() {
+            fs::canonicalize(&self.root).map_err(|e| BackendError::new(e.to_string()))
+        } else {
+            Ok(self.root.clone())
+        }
     }
 
     fn resolve(&self, rel: &str) -> Result<PathBuf, BackendError> {
@@ -89,6 +135,44 @@ impl LocalBackend {
                 }
             }
         }
+
+        // Canonicalize the deepest existing component and enforce root containment
+        // so symlinks cannot escape the backend root.
+        let canon_root = self.canonical_root()?;
+        if canon_root.exists() {
+            let mut cur = p.as_path();
+            loop {
+                match fs::symlink_metadata(cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            let target = fs::canonicalize(cur).map_err(|_| {
+                                BackendError::new("Path escapes local backend root")
+                            })?;
+                            if !target.starts_with(&canon_root) {
+                                return Err(BackendError::new("Path escapes local backend root"));
+                            }
+                            return Err(BackendError::new(
+                                "Symlinks are not permitted inside local backend path",
+                            ));
+                        }
+                        let canon = fs::canonicalize(cur)
+                            .map_err(|e| BackendError::new(e.to_string()))?;
+                        if !canon.starts_with(&canon_root) {
+                            return Err(BackendError::new("Path escapes local backend root"));
+                        }
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        match cur.parent() {
+                            Some(parent) if parent != cur => cur = parent,
+                            _ => break,
+                        }
+                    }
+                    Err(e) => return Err(BackendError::new(e.to_string())),
+                }
+            }
+        }
+
         Ok(p)
     }
 
@@ -98,9 +182,13 @@ impl LocalBackend {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(meta) = fs::metadata(&path) else {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
+            // Never follow symlinks during listing to avoid root escape and loops.
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             let rel = match path.strip_prefix(&self.root) {
                 Ok(r) => normalize_path(&r.to_string_lossy()),
                 Err(_) => continue,
@@ -118,9 +206,10 @@ impl LocalBackend {
                 if recursive {
                     self.walk(&path, true, out);
                 }
-            } else {
+            } else if meta.is_file() {
                 out.push(ObjectInfo::file(rel, meta.len(), mtime, String::new()));
             }
+            // Special filesystem objects (FIFOs, sockets, devices) are excluded.
         }
     }
 }
@@ -128,11 +217,15 @@ impl LocalBackend {
 impl Backend for LocalBackend {
     fn list_objects(&self, prefix: &str, recursive: bool) -> Result<Vec<ObjectInfo>, BackendError> {
         let target = self.resolve(prefix)?;
-        if !target.exists() {
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(BackendError::new(e.to_string())),
+        };
+        if meta.file_type().is_symlink() {
             return Ok(Vec::new());
         }
-        if target.is_file() {
-            let meta = fs::metadata(&target).map_err(|e| BackendError::new(e.to_string()))?;
+        if meta.is_file() {
             let mtime = meta.modified().map(system_time_secs).unwrap_or(0.0);
             return Ok(vec![ObjectInfo::file(
                 normalize_path(prefix),
@@ -140,6 +233,9 @@ impl Backend for LocalBackend {
                 mtime,
                 String::new(),
             )]);
+        }
+        if !meta.is_dir() {
+            return Ok(Vec::new());
         }
         let mut out = Vec::new();
         self.walk(&target, recursive, &mut out);
@@ -149,8 +245,11 @@ impl Backend for LocalBackend {
 
     fn stat(&self, path: &str) -> Result<ObjectInfo, BackendError> {
         let target = self.resolve(path)?;
-        let meta = fs::metadata(&target)
+        let meta = fs::symlink_metadata(&target)
             .map_err(|_| BackendError::new(format!("Object not found: {}", path)))?;
+        if meta.file_type().is_symlink() {
+            return Err(BackendError::new(format!("Object not found: {}", path)));
+        }
         let mtime = meta.modified().map(system_time_secs).unwrap_or(0.0);
         if meta.is_dir() {
             return Ok(ObjectInfo {
@@ -162,16 +261,27 @@ impl Backend for LocalBackend {
                 content_type: "inode/directory".to_string(),
             });
         }
+        if !meta.is_file() {
+            return Err(BackendError::new(format!("Object not found: {}", path)));
+        }
+        let etag = compute_file_etag(&target)?;
         Ok(ObjectInfo::file(
             normalize_path(path),
             meta.len(),
             mtime,
-            String::new(),
+            etag,
         ))
     }
 
     fn read_bytes(&self, path: &str) -> Result<Vec<u8>, BackendError> {
         let target = self.resolve(path)?;
+        let meta = fs::symlink_metadata(&target).map_err(|e| BackendError::new(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(BackendError::new(format!(
+                "Path is not a regular file: {}",
+                path
+            )));
+        }
         fs::read(&target).map_err(|e| BackendError::new(e.to_string()))
     }
 
@@ -182,11 +292,45 @@ impl Backend for LocalBackend {
         mtime: Option<f64>,
     ) -> Result<ObjectInfo, BackendError> {
         let target = self.resolve(path)?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| BackendError::new(e.to_string()))?;
-        }
-        fs::write(&target, data).map_err(|e| BackendError::new(e.to_string()))?;
-        let final_mtime = mtime.unwrap_or_else(now_secs);
+        let parent = target
+            .parent()
+            .ok_or_else(|| BackendError::new("Invalid destination path"))?;
+        fs::create_dir_all(parent).map_err(|e| BackendError::new(e.to_string()))?;
+
+        // Write atomically via a unique temporary file in the destination directory.
+        let (tmp_path, mut tmp_file) = create_unique_temp_file(parent)?;
+        let write_result = (|| -> Result<f64, BackendError> {
+            tmp_file
+                .write_all(data)
+                .map_err(|e| BackendError::new(e.to_string()))?;
+            tmp_file
+                .flush()
+                .map_err(|e| BackendError::new(e.to_string()))?;
+            if let Some(m) = mtime {
+                if m.is_finite() && m >= 0.0 {
+                    let sys_t = UNIX_EPOCH + Duration::from_secs_f64(m);
+                    tmp_file
+                        .set_modified(sys_t)
+                        .map_err(|e| BackendError::new(e.to_string()))?;
+                }
+            }
+            drop(tmp_file);
+            fs::rename(&tmp_path, &target).map_err(|e| BackendError::new(e.to_string()))?;
+            let persisted_mtime = fs::metadata(&target)
+                .and_then(|m| m.modified())
+                .map(system_time_secs)
+                .unwrap_or_else(|_| mtime.unwrap_or_else(now_secs));
+            Ok(persisted_mtime)
+        })();
+
+        let final_mtime = match write_result {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+
         let etag = hex_encode(&sha256(data)[..16]);
         Ok(ObjectInfo::file(
             normalize_path(path),

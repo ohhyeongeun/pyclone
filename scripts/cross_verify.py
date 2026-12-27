@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,13 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from pyclone.backends.crypt import _DEFAULT_SALT, _derive_keys, decrypt_bytes, encrypt_bytes
 
-RUST_BIN = ROOT / "rust" / "target" / "release" / "pyclone-rs.exe"
+_DEFAULT_BIN_NAME = "pyclone-rs.exe" if sys.platform == "win32" else "pyclone-rs"
+RUST_BIN = Path(
+    os.environ.get(
+        "PYCLONE_RS_BIN",
+        str(ROOT / "rust" / "target" / "release" / _DEFAULT_BIN_NAME),
+    )
+)
 
 
 def verify_crypt_interop() -> None:

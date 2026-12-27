@@ -1,13 +1,47 @@
-use pyclone_rs::backend::{Backend, MemoryBackend};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use pyclone_rs::backend::{Backend, LocalBackend, MemoryBackend};
 use pyclone_rs::config::{parse_remote_spec, RemoteSpec};
 use pyclone_rs::crypt::{
     decrypt_bytes, decrypt_segment, derive_keys, encrypt_bytes, encrypt_segment, CryptBackend,
     DEFAULT_SALT,
 };
-use pyclone_rs::filters::{parse_size, FilterConfig};
+use pyclone_rs::filters::{glob_match, parse_size, FilterConfig};
 use pyclone_rs::models::ObjectInfo;
-use pyclone_rs::operations::{check, copy, delete_path, sync, TransferOptions};
+use pyclone_rs::operations::{check, copy, delete_path, sync, RateLimiter, TransferOptions};
 use pyclone_rs::sha256::{hex_encode, hmac_sha256, sha256};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "pyclone_rs_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 #[test]
 fn test_sha256_and_hmac_vectors() {
@@ -92,6 +126,20 @@ fn test_filters_and_remote_spec() {
 }
 
 #[test]
+fn test_glob_character_classes() {
+    assert!(glob_match("[ab].txt", "a.txt"));
+    assert!(glob_match("[ab].txt", "b.txt"));
+    assert!(!glob_match("[ab].txt", "c.txt"));
+    assert!(glob_match("secret[0-9].txt", "secret5.txt"));
+    assert!(!glob_match("secret[0-9].txt", "secreta.txt"));
+    assert!(glob_match("file[!0-9].txt", "filea.txt"));
+    assert!(!glob_match("file[!0-9].txt", "file3.txt"));
+    assert!(glob_match("file[^0-9].txt", "filez.txt"));
+    assert!(glob_match("*[0-9].log", "app2.log"));
+    assert!(glob_match("a[bc*.txt", "a[bcx.txt"));
+}
+
+#[test]
 fn test_parallel_copy_sync_check_delete() {
     let src = MemoryBackend::new();
     let dst = MemoryBackend::new();
@@ -121,4 +169,110 @@ fn test_parallel_copy_sync_check_delete() {
 
     let d_stats = delete_path(&dst, "sub", &opts);
     assert_eq!(d_stats.deleted, 2);
+}
+
+#[test]
+fn test_local_backend_checksum_detects_same_size_same_mtime() {
+    let src_dir = TempDir::new("chk_src");
+    let dst_dir = TempDir::new("chk_dst");
+    let src = LocalBackend::new(&src_dir.path);
+    let dst = LocalBackend::new(&dst_dir.path);
+
+    let ts = 1_700_000_000.0;
+    src.write_bytes("data.txt", b"good", Some(ts)).unwrap();
+    dst.write_bytes("data.txt", b"evil", Some(ts)).unwrap();
+
+    let opts = TransferOptions {
+        checksum: true,
+        transfers: 1,
+        ..Default::default()
+    };
+    let chk = check(&src, "", &dst, "", &opts).unwrap();
+    assert!(!chk.is_ok());
+    assert_eq!(chk.differ, vec!["data.txt".to_string()]);
+
+    let c_stats = copy(&src, "", &dst, "", &opts);
+    assert_eq!(c_stats.copied, 1);
+    assert_eq!(dst.read_bytes("data.txt").unwrap(), b"good");
+}
+
+#[test]
+fn test_local_backend_persists_mtime_and_atomic_replace_cleans_tmp() {
+    let src_dir = TempDir::new("mtime_src");
+    let dst_dir = TempDir::new("mtime_dst");
+    let src = LocalBackend::new(&src_dir.path);
+    let dst = LocalBackend::new(&dst_dir.path);
+
+    let ts = 1_700_000_000.0;
+    src.write_bytes("hello.txt", b"v1", Some(ts)).unwrap();
+    let st = src.stat("hello.txt").unwrap();
+    assert!((st.mtime - ts).abs() < 1.0);
+
+    // Overwrite and ensure no leftover temp files remain.
+    src.write_bytes("hello.txt", b"v2-updated", Some(ts)).unwrap();
+    let entries: Vec<String> = fs::read_dir(&src_dir.path)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries, vec!["hello.txt".to_string()]);
+
+    // Default copy followed by second copy should skip (persisted mtime matches).
+    let opts = TransferOptions::default();
+    let first = copy(&src, "", &dst, "", &opts);
+    assert_eq!(first.copied, 1);
+    let second = copy(&src, "", &dst, "", &opts);
+    assert_eq!(second.copied, 0);
+    assert_eq!(second.skipped, 1);
+}
+
+#[test]
+fn test_rate_limiter_allows_transfer_larger_than_bucket() {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let limiter = RateLimiter::new(1000);
+        // 1500 > 1000 bucket capacity: must finish in ~0.5s, never loop forever.
+        limiter.consume(1500);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("RateLimiter deadlocked when consuming more than bucket capacity");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_local_backend_symlink_escape_prevented() {
+    use std::os::unix::fs::symlink;
+
+    let root_dir = TempDir::new("sym_root");
+    let outside_dir = TempDir::new("sym_outside");
+    let victim = outside_dir.path.join("victim.txt");
+    fs::write(&victim, b"do-not-delete").unwrap();
+    symlink(&outside_dir.path, root_dir.path.join("link")).unwrap();
+
+    let backend = LocalBackend::new(&root_dir.path);
+    let listed = backend.list_objects("", true).unwrap();
+    assert!(listed.is_empty());
+    assert!(backend.stat("link/victim.txt").is_err());
+    assert!(backend.read_bytes("link/victim.txt").is_err());
+    assert!(backend.delete("link/victim.txt").is_err());
+    assert!(backend.write_bytes("link/pwned.txt", b"x", None).is_err());
+    assert!(victim.exists());
+    assert_eq!(fs::read(&victim).unwrap(), b"do-not-delete");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_local_backend_excludes_special_files() {
+    use std::process::Command;
+
+    let root_dir = TempDir::new("fifo_root");
+    let pipe = root_dir.path.join("pipe");
+    let status = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(status.success());
+
+    let backend = LocalBackend::new(&root_dir.path);
+    let listed = backend.list_objects("", true).unwrap();
+    assert!(listed.is_empty());
+    assert!(backend.read_bytes("pipe").is_err());
 }

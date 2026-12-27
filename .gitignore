@@ -12,3 +12,6 @@ htmlcov/
 *.conf
 .DS_Store
 Thumbs.db
+
+# Rust
+rust/target/
